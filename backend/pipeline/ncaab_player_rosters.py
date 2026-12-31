@@ -563,31 +563,33 @@ async def sync_boxscores_incremental_async(
                 failed_games += 1
     else:
         import httpx
-        from curl_cffi.requests import AsyncSession
-        from backend.pipeline.ncaab_archive_feed import build_espn_curl_options
+        from backend.pipeline.ncaab_archive_feed import fetch_espn_json_resilient_async
+
+        curl_cls = None
+        try:
+            from curl_cffi.requests import AsyncSession as _CurlAsyncSession
+
+            curl_cls = _CurlAsyncSession
+        except Exception:
+            curl_cls = None
 
         sem = asyncio.Semaphore(max(1, int(concurrency)))
         chunk_sz = max(100, int(checkpoint_every))
-        curl_opts = build_espn_curl_options("site.api.espn.com", 443)
+        prefer_web_mirror: dict[str, bool] = {"active": True}
         hx_limits = httpx.Limits(max_connections=max(56, concurrency + 12), max_keepalive_connections=concurrency)
 
-        async with (
-            AsyncSession(
-                impersonate="chrome",
-                max_clients=max(56, concurrency + 12),
-                curl_options=curl_opts,
-            ) as c_sess,
-            httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=hx_limits, follow_redirects=True, timeout=22.0) as hx_client,
-        ):
+        async def _run_boxscore_chunks(c_sess: Any | None, hx_client: Any) -> None:
+            nonlocal fetched_games, failed_games
+
             async def _fetch_one(g: NCAABGameRecord) -> tuple[str, list[dict[str, Any]]]:
                 url = ESPN_NCAAB_SUMMARY_URL_TEMPLATE.format(game_id=g.game_id)
                 async with sem:
-                    code, payload = await _fetch_json_with_retry_async(
+                    code, payload, _err = await fetch_espn_json_resilient_async(
                         url,
                         curl_session=c_sess,
                         httpx_client=hx_client,
-                        headers=NCAAB_BROWSER_HEADERS,
-                        timeout=22.0,
+                        prefer_web_mirror=prefer_web_mirror,
+                        timeout=20.0,
                         max_attempts=3,
                     )
                 if code == 200 and isinstance(payload, Mapping):
@@ -620,6 +622,13 @@ async def sync_boxscores_incremental_async(
                         f"    [ESPN NCAAB Boxscores] پیشرفت Checkpoint: {min(start_i + len(batch), len(missing_games)):,}/{len(missing_games):,} "
                         f"(ذخیره موفق={fetched_games:,})"
                     )
+
+        async with httpx.AsyncClient(limits=hx_limits, follow_redirects=True, timeout=22.0) as hx_client:
+            if curl_cls is not None:
+                async with curl_cls(impersonate="chrome", max_clients=max(56, concurrency + 12)) as c_sess:
+                    await _run_boxscore_chunks(c_sess, hx_client)
+            else:
+                await _run_boxscore_chunks(None, hx_client)
 
     if new_rows or not parquet_path.is_file():
         save_boxscores_parquet_rows(parquet_path, [*existing_rows, *new_rows])
@@ -888,50 +897,56 @@ async def sync_espn_live_rosters_and_injuries_async(
         }
     else:
         import httpx
-        from curl_cffi.requests import AsyncSession
-        from backend.pipeline.ncaab_archive_feed import build_espn_curl_options
+        from backend.pipeline.ncaab_archive_feed import fetch_espn_json_resilient_async
 
-        sem = asyncio.Semaphore(32)
-        curl_opts = build_espn_curl_options("site.api.espn.com", 443)
-        hx_limits = httpx.Limits(max_connections=44, max_keepalive_connections=32)
-        async with (
-            AsyncSession(impersonate="chrome", max_clients=44, curl_options=curl_opts) as c_sess,
-            httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=hx_limits, follow_redirects=True, timeout=20.0) as hx_client,
-        ):
-            _ic, inj_res = await _fetch_json_with_retry_async(
+        curl_cls = None
+        try:
+            from curl_cffi.requests import AsyncSession as _CurlAsyncSession
+
+            curl_cls = _CurlAsyncSession
+        except Exception:
+            curl_cls = None
+
+        sem = asyncio.Semaphore(28)
+        prefer_web_mirror: dict[str, bool] = {"active": True}
+        hx_limits = httpx.Limits(max_connections=40, max_keepalive_connections=28)
+
+        async def _run_live_sync(c_sess: Any | None, hx_client: Any) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+            _ic, inj_res, _ie = await fetch_espn_json_resilient_async(
                 ESPN_NCAAB_INJURIES_URL,
                 curl_session=c_sess,
                 httpx_client=hx_client,
-                headers=NCAAB_BROWSER_HEADERS,
+                prefer_web_mirror=prefer_web_mirror,
                 timeout=20.0,
             )
-            inj_payload = inj_res if isinstance(inj_res, dict) else {"injuries": []}
+            inj_p = inj_res if isinstance(inj_res, dict) else {"injuries": []}
 
             async def _fetch_pending_sum(gid: str) -> dict[str, Any] | None:
                 url = ESPN_NCAAB_SUMMARY_URL_TEMPLATE.format(game_id=gid)
                 async with sem:
-                    rc, r_json = await _fetch_json_with_retry_async(
+                    rc, r_json, _re = await fetch_espn_json_resilient_async(
                         url,
                         curl_session=c_sess,
                         httpx_client=hx_client,
-                        headers=NCAAB_BROWSER_HEADERS,
+                        prefer_web_mirror=prefer_web_mirror,
                         timeout=18.0,
                         max_attempts=2,
                     )
                 return r_json if (rc == 200 and isinstance(r_json, dict)) else None
 
+            pend_sums: list[dict[str, Any]] = []
             if pending_near_games:
                 sum_res = await asyncio.gather(*(_fetch_pending_sum(g.game_id) for g in pending_near_games[:120]))
-                pending_summaries = [s for s in sum_res if isinstance(s, dict)]
+                pend_sums = [s for s in sum_res if isinstance(s, dict)]
 
             async def _fetch_roster(tri: str, eid: str) -> tuple[str, dict[str, Any]]:
                 url = ESPN_NCAAB_TEAM_ROSTER_URL_TEMPLATE.format(espn_id=eid)
                 async with sem:
-                    rc, r_json = await _fetch_json_with_retry_async(
+                    rc, r_json, _re = await fetch_espn_json_resilient_async(
                         url,
                         curl_session=c_sess,
                         httpx_client=hx_client,
-                        headers=NCAAB_BROWSER_HEADERS,
+                        prefer_web_mirror=prefer_web_mirror,
                         timeout=20.0,
                         max_attempts=2,
                     )
@@ -940,7 +955,14 @@ async def sync_espn_live_rosters_and_injuries_async(
             pairs = await asyncio.gather(
                 *(_fetch_roster(tri, sp.espn_id) for tri, sp in target_team_specs.items() if sp.espn_id.isdigit())
             )
-            rosters_raw = dict(pairs)
+            return inj_p, dict(pairs), pend_sums
+
+        async with httpx.AsyncClient(limits=hx_limits, follow_redirects=True, timeout=22.0) as hx_client:
+            if curl_cls is not None:
+                async with curl_cls(impersonate="chrome", max_clients=40) as c_sess:
+                    inj_payload, rosters_raw, pending_summaries = await _run_live_sync(c_sess, hx_client)
+            else:
+                inj_payload, rosters_raw, pending_summaries = await _run_live_sync(None, hx_client)
 
     injuries_by_team = parse_espn_injuries_payload(inj_payload, pending_summaries=pending_summaries)
     teams_data: dict[str, dict[str, Any]] = {}

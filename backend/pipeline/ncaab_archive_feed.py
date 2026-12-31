@@ -416,75 +416,122 @@ def parse_espn_scoreboard_events(
     return out
 
 
-def build_espn_curl_options(host: str = "site.api.espn.com", port: int = 443) -> dict[Any, Any]:
-    """Pre-resolve ESPN host via OS `getaddrinfo` so `curl_cffi` `c-ares` never hits container UDP DNS timeouts."""
-    import socket
+ESPN_CURL_HEADERS: dict[str, str] = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
-    try:
-        from curl_cffi import CurlOpt
 
-        ips = sorted({addr[4][0] for addr in socket.getaddrinfo(host, port, socket.AF_INET) if addr[4] and addr[4][0]})
-        if ips:
-            return {CurlOpt.RESOLVE: [f"{host}:{port}:{','.join(ips)}"]}
-    except Exception:
-        pass
-    return {}
+async def fetch_espn_json_resilient_async(
+    primary_url: str,
+    *,
+    curl_session: Any | None,
+    httpx_client: Any | None,
+    prefer_web_mirror: dict[str, bool],
+    timeout: float = 20.0,
+    max_attempts: int = 3,
+) -> tuple[int, dict[str, Any] | None, str]:
+    """Fetch ESPN NCAAB JSON using `curl_cffi(impersonate='chrome')` + `site.web.api.espn.com` mirror + `httpx` fallback.
+
+    Mirrors the production-proven dual-mirror pattern from `NBA-ASTRO-DATA-PIPELINE` and `NCAAB-FUSION-SIGNAL`:
+    - When datacenter WAF blocks `site.api.espn.com` (HTTP 403), automatically switches to `site.web.api.espn.com`
+      and sets `prefer_web_mirror['active'] = True` so all subsequent requests hit the working mirror first.
+    - Preserves `curl_cffi`'s native Chrome `User-Agent` so TLS JA3/HTTP2 fingerprint matches 100%.
+    """
+    mirror_url = primary_url.replace("://site.api.espn.com/", "://site.web.api.espn.com/")
+    if mirror_url != primary_url:
+        candidate_urls = [mirror_url, primary_url] if prefer_web_mirror.get("active") else [primary_url, mirror_url]
+    else:
+        candidate_urls = [primary_url]
+
+    last_code = 0
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        for cand_url in candidate_urls:
+            is_mirror = "://site.web.api.espn.com/" in cand_url
+            if curl_session is not None:
+                try:
+                    c_resp = await curl_session.get(cand_url, headers=ESPN_CURL_HEADERS, timeout=timeout)
+                    c_code = int(c_resp.status_code)
+                    last_code = c_code
+                    if c_code == 200:
+                        data = c_resp.json()
+                        if isinstance(data, dict):
+                            if is_mirror:
+                                prefer_web_mirror["active"] = True
+                            return 200, data, ""
+                    if c_code == 404:
+                        return 404, None, ""
+                except Exception as exc:
+                    last_err = f"curl:{type(exc).__name__}"
+
+            if httpx_client is not None:
+                try:
+                    h_resp = await httpx_client.get(cand_url, headers=NCAAB_BROWSER_HEADERS, timeout=timeout)
+                    h_code = int(h_resp.status_code)
+                    last_code = h_code
+                    if h_code == 200:
+                        data = h_resp.json()
+                        if isinstance(data, dict):
+                            if is_mirror:
+                                prefer_web_mirror["active"] = True
+                            return 200, data, ""
+                    if h_code == 404:
+                        return 404, None, ""
+                except Exception as exc:
+                    last_err = f"httpx:{type(exc).__name__}"
+
+        if attempt < max_attempts:
+            await asyncio.sleep(0.45 * attempt)
+
+    return last_code, None, last_err
 
 
 async def _fetch_espn_dates_async(
     dates_to_fetch: Sequence[tuple[str, str]],
     *,
-    concurrency: int = 32,
+    concurrency: int = 28,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, tuple[str, list[dict[str, Any]]]]:
-    """Fetch `(season_label, YYYYMMDD)` scoreboard JSONs in parallel via `curl_cffi(impersonate='chrome')` + `httpx` fallback."""
+    """Fetch `(season_label, YYYYMMDD)` scoreboard JSONs in parallel via `curl_cffi(impersonate='chrome')` + mirror/httpx fallback."""
     if not dates_to_fetch:
         return {}
     sem = asyncio.Semaphore(max(1, int(concurrency)))
     fetched: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    prefer_web_mirror: dict[str, bool] = {"active": True}
+    diag_samples: list[str] = []
 
     import httpx
-    from curl_cffi.requests import AsyncSession
 
-    curl_opts = build_espn_curl_options("site.api.espn.com", 443)
-    httpx_limits = httpx.Limits(max_connections=max(40, concurrency + 8), max_keepalive_connections=concurrency)
+    curl_cls = None
+    try:
+        from curl_cffi.requests import AsyncSession as _CurlAsyncSession
 
-    async with (
-        AsyncSession(
-            impersonate="chrome",
-            max_clients=max(40, concurrency + 8),
-            curl_options=curl_opts,
-        ) as sess,
-        httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=httpx_limits, follow_redirects=True, timeout=25.0) as hx_client,
-    ):
+        curl_cls = _CurlAsyncSession
+    except Exception:
+        curl_cls = None
+
+    httpx_limits = httpx.Limits(max_connections=max(36, concurrency + 8), max_keepalive_connections=concurrency)
+
+    async def _run_batches(c_sess: Any | None, hx_client: Any) -> None:
         async def _one(s_lbl: str, ymd: str) -> tuple[str, str, list[dict[str, Any]] | None]:
             url = ESPN_NCAAB_SCOREBOARD_URL_TEMPLATE.format(yyyymmdd=ymd)
-            for attempt in range(1, 4):
-                try:
-                    async with sem:
-                        resp = await sess.get(url, headers=NCAAB_BROWSER_HEADERS, timeout=22)
-                    code = int(resp.status_code)
-                    if code == 200:
-                        data = resp.json()
-                        evs = data.get("events") if isinstance(data, Mapping) else []
-                        return s_lbl, ymd, (list(evs) if isinstance(evs, list) else [])
-                    if code == 404:
-                        return s_lbl, ymd, []
-                except Exception:
-                    try:
-                        async with sem:
-                            h_resp = await hx_client.get(url)
-                        h_code = int(h_resp.status_code)
-                        if h_code == 200:
-                            data = h_resp.json()
-                            evs = data.get("events") if isinstance(data, Mapping) else []
-                            return s_lbl, ymd, (list(evs) if isinstance(evs, list) else [])
-                        if h_code == 404:
-                            return s_lbl, ymd, []
-                    except Exception:
-                        pass
-                if attempt < 3:
-                    await asyncio.sleep(0.5 * attempt)
+            async with sem:
+                code, data, err = await fetch_espn_json_resilient_async(
+                    url,
+                    curl_session=c_sess,
+                    httpx_client=hx_client,
+                    prefer_web_mirror=prefer_web_mirror,
+                    timeout=20.0,
+                    max_attempts=3,
+                )
+            if code == 200 and isinstance(data, Mapping):
+                evs = data.get("events")
+                return s_lbl, ymd, (list(evs) if isinstance(evs, list) else [])
+            if code == 404:
+                return s_lbl, ymd, []
+            if len(diag_samples) < 3:
+                diag_samples.append(f"{ymd}:HTTP_{code}:{err}")
             return s_lbl, ymd, None
 
         batch_sz = 200
@@ -495,9 +542,18 @@ async def _fetch_espn_dates_async(
                 if evs is not None:
                     fetched[ymd] = (s_lbl, evs)
             if log_fn and len(dates_to_fetch) > batch_sz:
+                extra = f" | diag={diag_samples[0]}" if (not fetched and diag_samples) else ""
                 log_fn(
-                    f"  [ESPN NCAAB Scoreboard] دریافت {min(i + len(batch), len(dates_to_fetch)):,}/{len(dates_to_fetch):,} روز تقویم (موفق={len(fetched):,})..."
+                    f"  [ESPN NCAAB Scoreboard] دریافت {min(i + len(batch), len(dates_to_fetch)):,}/{len(dates_to_fetch):,} روز تقویم (موفق={len(fetched):,}{extra})..."
                 )
+
+    async with httpx.AsyncClient(limits=httpx_limits, follow_redirects=True, timeout=22.0) as hx_client:
+        if curl_cls is not None:
+            async with curl_cls(impersonate="chrome", max_clients=max(36, concurrency + 8)) as c_sess:
+                await _run_batches(c_sess, hx_client)
+        else:
+            await _run_batches(None, hx_client)
+
     return fetched
 
 
