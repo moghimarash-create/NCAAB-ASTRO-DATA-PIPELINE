@@ -416,35 +416,73 @@ def parse_espn_scoreboard_events(
     return out
 
 
+def build_espn_curl_options(host: str = "site.api.espn.com", port: int = 443) -> dict[Any, Any]:
+    """Pre-resolve ESPN host via OS `getaddrinfo` so `curl_cffi` `c-ares` never hits container UDP DNS timeouts."""
+    import socket
+
+    try:
+        from curl_cffi import CurlOpt
+
+        ips = sorted({addr[4][0] for addr in socket.getaddrinfo(host, port, socket.AF_INET) if addr[4] and addr[4][0]})
+        if ips:
+            return {CurlOpt.RESOLVE: [f"{host}:{port}:{','.join(ips)}"]}
+    except Exception:
+        pass
+    return {}
+
+
 async def _fetch_espn_dates_async(
     dates_to_fetch: Sequence[tuple[str, str]],
     *,
     concurrency: int = 32,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, tuple[str, list[dict[str, Any]]]]:
-    """Fetch `(season_label, YYYYMMDD)` scoreboard JSONs in parallel via `curl_cffi(impersonate='chrome')`."""
+    """Fetch `(season_label, YYYYMMDD)` scoreboard JSONs in parallel via `curl_cffi(impersonate='chrome')` + `httpx` fallback."""
     if not dates_to_fetch:
         return {}
     sem = asyncio.Semaphore(max(1, int(concurrency)))
     fetched: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 
+    import httpx
     from curl_cffi.requests import AsyncSession
 
-    async with AsyncSession(impersonate="chrome", max_clients=max(36, concurrency + 4)) as sess:
+    curl_opts = build_espn_curl_options("site.api.espn.com", 443)
+    httpx_limits = httpx.Limits(max_connections=max(40, concurrency + 8), max_keepalive_connections=concurrency)
+
+    async with (
+        AsyncSession(
+            impersonate="chrome",
+            max_clients=max(40, concurrency + 8),
+            curl_options=curl_opts,
+        ) as sess,
+        httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=httpx_limits, follow_redirects=True, timeout=25.0) as hx_client,
+    ):
         async def _one(s_lbl: str, ymd: str) -> tuple[str, str, list[dict[str, Any]] | None]:
             url = ESPN_NCAAB_SCOREBOARD_URL_TEMPLATE.format(yyyymmdd=ymd)
             for attempt in range(1, 4):
                 try:
                     async with sem:
-                        resp = await sess.get(url, headers=NCAAB_BROWSER_HEADERS, timeout=25)
-                    if int(resp.status_code) == 200:
+                        resp = await sess.get(url, headers=NCAAB_BROWSER_HEADERS, timeout=22)
+                    code = int(resp.status_code)
+                    if code == 200:
                         data = resp.json()
                         evs = data.get("events") if isinstance(data, Mapping) else []
                         return s_lbl, ymd, (list(evs) if isinstance(evs, list) else [])
-                    if int(resp.status_code) == 404:
+                    if code == 404:
                         return s_lbl, ymd, []
                 except Exception:
-                    pass
+                    try:
+                        async with sem:
+                            h_resp = await hx_client.get(url)
+                        h_code = int(h_resp.status_code)
+                        if h_code == 200:
+                            data = h_resp.json()
+                            evs = data.get("events") if isinstance(data, Mapping) else []
+                            return s_lbl, ymd, (list(evs) if isinstance(evs, list) else [])
+                        if h_code == 404:
+                            return s_lbl, ymd, []
+                    except Exception:
+                        pass
                 if attempt < 3:
                     await asyncio.sleep(0.5 * attempt)
             return s_lbl, ymd, None
@@ -458,7 +496,7 @@ async def _fetch_espn_dates_async(
                     fetched[ymd] = (s_lbl, evs)
             if log_fn and len(dates_to_fetch) > batch_sz:
                 log_fn(
-                    f"  [ESPN NCAAB Scoreboard] دریافت {min(i + len(batch), len(dates_to_fetch)):,}/{len(dates_to_fetch):,} روز تقویم..."
+                    f"  [ESPN NCAAB Scoreboard] دریافت {min(i + len(batch), len(dates_to_fetch)):,}/{len(dates_to_fetch):,} روز تقویم (موفق={len(fetched):,})..."
                 )
     return fetched
 
@@ -509,7 +547,6 @@ def fetch_multi_season_ncaab_games(
 
         missing_or_live: list[tuple[str, str]] = []
         for s_clean, ymd, d_obj in all_season_dates:
-            # Refresh recent/today/future dates (up to +21 days or uncached future dates) or any uncached historical date
             if ymd not in cached_map:
                 missing_or_live.append((s_clean, ymd))
             elif refresh_cutoff <= d_obj <= (today_et + dt.timedelta(days=14)):
@@ -521,10 +558,10 @@ def fetch_multi_season_ncaab_games(
                     f"  [NCAAB Archive] همگام‌سازی {len(missing_or_live):,} روز از ESPN D1 (`groups=50` · کش قبلی={len(cached_map):,} روز)..."
                 )
             newly_fetched = asyncio.run(_fetch_espn_dates_async(missing_or_live, concurrency=32, log_fn=log_fn))
-            # Only freeze historical dates (< refresh_cutoff) or non-empty future dates permanently; keep all in cache
             merged_cache = dict(cached_map)
-            merged_cache.update(newly_fetched)
-            _save_scoreboard_date_cache(cache_path, merged_cache)
+            if newly_fetched:
+                merged_cache.update(newly_fetched)
+                _save_scoreboard_date_cache(cache_path, merged_cache)
             events_by_ymd = {ymd: merged_cache[ymd] for _s, ymd, _d in all_season_dates if ymd in merged_cache}
         else:
             if log_fn:
@@ -557,6 +594,10 @@ def fetch_multi_season_ncaab_games(
         by_gid.values(),
         key=lambda g: (g.game_date_et.isoformat(), g.scheduled_start_utc_iso, g.game_id),
     )
+    if not ordered and season_fetcher is None and date_fetcher is None:
+        if cache_path.is_file():
+            cache_path.unlink(missing_ok=True)
+        raise RuntimeError("هیچ مسابقه معتبری از فید ESPN NCAAB دریافت نشد؛ کش موقت پاک‌سازی شد، لطفاً مجدداً اجرا کنید.")
     save_venue_sidecar(base_dir, ordered)
 
     per_season_summary: dict[str, dict[str, int]] = {

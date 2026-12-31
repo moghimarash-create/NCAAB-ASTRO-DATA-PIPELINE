@@ -459,27 +459,39 @@ def _read_cached_boxscore_game_ids(parquet_path: Path) -> set[str]:
 async def _fetch_json_with_retry_async(
     url: str,
     *,
-    curl_session: Any,
+    curl_session: Any | None,
+    httpx_client: Any | None = None,
     headers: dict[str, str],
     timeout: float = 22.0,
     max_attempts: int = 3,
 ) -> tuple[int, dict[str, Any] | None]:
     for attempt in range(1, max_attempts + 1):
-        try:
-            resp = await curl_session.get(url, headers=headers, timeout=timeout)
-            code = int(resp.status_code)
-            if code == 200:
-                return 200, resp.json()
-            if code == 404:
-                return 404, None
-            if code in (403, 408, 429, 500, 502, 503, 504) and attempt < max_attempts:
-                await asyncio.sleep(0.55 * attempt)
-                continue
-            return code, None
-        except Exception:
-            if attempt < max_attempts:
-                await asyncio.sleep(0.55 * attempt)
-                continue
+        if curl_session is not None:
+            try:
+                resp = await curl_session.get(url, headers=headers, timeout=timeout)
+                code = int(resp.status_code)
+                if code == 200:
+                    return 200, resp.json()
+                if code == 404:
+                    return 404, None
+                if code not in (403, 408, 429, 500, 502, 503, 504):
+                    return code, None
+            except Exception:
+                pass
+        if httpx_client is not None:
+            try:
+                h_resp = await httpx_client.get(url, headers=headers, timeout=timeout)
+                h_code = int(h_resp.status_code)
+                if h_code == 200:
+                    return 200, h_resp.json()
+                if h_code == 404:
+                    return 404, None
+                if h_code not in (403, 408, 429, 500, 502, 503, 504):
+                    return h_code, None
+            except Exception:
+                pass
+        if attempt < max_attempts:
+            await asyncio.sleep(0.55 * attempt)
     return 0, None
 
 
@@ -550,18 +562,30 @@ async def sync_boxscores_incremental_async(
             else:
                 failed_games += 1
     else:
+        import httpx
         from curl_cffi.requests import AsyncSession
+        from backend.pipeline.ncaab_archive_feed import build_espn_curl_options
 
         sem = asyncio.Semaphore(max(1, int(concurrency)))
         chunk_sz = max(100, int(checkpoint_every))
+        curl_opts = build_espn_curl_options("site.api.espn.com", 443)
+        hx_limits = httpx.Limits(max_connections=max(56, concurrency + 12), max_keepalive_connections=concurrency)
 
-        async with AsyncSession(impersonate="chrome", max_clients=max(52, concurrency + 8)) as c_sess:
+        async with (
+            AsyncSession(
+                impersonate="chrome",
+                max_clients=max(56, concurrency + 12),
+                curl_options=curl_opts,
+            ) as c_sess,
+            httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=hx_limits, follow_redirects=True, timeout=22.0) as hx_client,
+        ):
             async def _fetch_one(g: NCAABGameRecord) -> tuple[str, list[dict[str, Any]]]:
                 url = ESPN_NCAAB_SUMMARY_URL_TEMPLATE.format(game_id=g.game_id)
                 async with sem:
                     code, payload = await _fetch_json_with_retry_async(
                         url,
                         curl_session=c_sess,
+                        httpx_client=hx_client,
                         headers=NCAAB_BROWSER_HEADERS,
                         timeout=22.0,
                         max_attempts=3,
@@ -863,13 +887,21 @@ async def sync_espn_live_rosters_and_injuries_async(
             for tri, sp in target_team_specs.items()
         }
     else:
+        import httpx
         from curl_cffi.requests import AsyncSession
+        from backend.pipeline.ncaab_archive_feed import build_espn_curl_options
 
         sem = asyncio.Semaphore(32)
-        async with AsyncSession(impersonate="chrome", max_clients=40) as c_sess:
+        curl_opts = build_espn_curl_options("site.api.espn.com", 443)
+        hx_limits = httpx.Limits(max_connections=44, max_keepalive_connections=32)
+        async with (
+            AsyncSession(impersonate="chrome", max_clients=44, curl_options=curl_opts) as c_sess,
+            httpx.AsyncClient(headers=NCAAB_BROWSER_HEADERS, limits=hx_limits, follow_redirects=True, timeout=20.0) as hx_client,
+        ):
             _ic, inj_res = await _fetch_json_with_retry_async(
                 ESPN_NCAAB_INJURIES_URL,
                 curl_session=c_sess,
+                httpx_client=hx_client,
                 headers=NCAAB_BROWSER_HEADERS,
                 timeout=20.0,
             )
@@ -879,7 +911,12 @@ async def sync_espn_live_rosters_and_injuries_async(
                 url = ESPN_NCAAB_SUMMARY_URL_TEMPLATE.format(game_id=gid)
                 async with sem:
                     rc, r_json = await _fetch_json_with_retry_async(
-                        url, curl_session=c_sess, headers=NCAAB_BROWSER_HEADERS, timeout=18.0, max_attempts=2
+                        url,
+                        curl_session=c_sess,
+                        httpx_client=hx_client,
+                        headers=NCAAB_BROWSER_HEADERS,
+                        timeout=18.0,
+                        max_attempts=2,
                     )
                 return r_json if (rc == 200 and isinstance(r_json, dict)) else None
 
@@ -891,7 +928,12 @@ async def sync_espn_live_rosters_and_injuries_async(
                 url = ESPN_NCAAB_TEAM_ROSTER_URL_TEMPLATE.format(espn_id=eid)
                 async with sem:
                     rc, r_json = await _fetch_json_with_retry_async(
-                        url, curl_session=c_sess, headers=NCAAB_BROWSER_HEADERS, timeout=20.0, max_attempts=2
+                        url,
+                        curl_session=c_sess,
+                        httpx_client=hx_client,
+                        headers=NCAAB_BROWSER_HEADERS,
+                        timeout=20.0,
+                        max_attempts=2,
                     )
                 return tri, (r_json if (rc == 200 and isinstance(r_json, dict)) else {"athletes": []})
 
